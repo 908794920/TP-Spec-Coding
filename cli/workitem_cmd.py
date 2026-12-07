@@ -273,6 +273,12 @@ def cmd_workitem_retry(args) -> int:
     return _write(args, write)
 
 
+def cmd_workitem_rebind(args) -> int:
+    from .work_units import rebind
+    return _write(args, lambda conn, task, facts: rebind(conn, task, facts, _json_file(args.file),
+        evidence=args.evidence, reason=args.reason, actor=args.role, agent=args.agent))
+
+
 def cmd_workitem_candidate(args) -> int:
     from .work_units import record_candidate
     return _write(args, lambda conn, task, facts: record_candidate(conn, task, facts, _json_file(args.file),
@@ -383,13 +389,14 @@ def add_workitem_subparsers(workitem_parser) -> None:
     p_list.set_defaults(func=cmd_workitem_list)
 
     for name, function in (("receive", cmd_workitem_receive), ("retry", cmd_workitem_retry),
-                           ("candidate", cmd_workitem_candidate), ("supersede", cmd_workitem_supersede)):
+                           ("candidate", cmd_workitem_candidate), ("supersede", cmd_workitem_supersede),
+                           ("rebind", cmd_workitem_rebind)):
         parser = sub.add_parser(name, help="Record scoped Work " + name + "; no product operation")
         parser.add_argument("--task", required=True)
         parser.add_argument("--db", default=None)
         parser.add_argument("--role", required=True)
         parser.add_argument("--agent", required=True)
-        if name != "candidate":
+        if name not in {"candidate", "rebind"}:
             parser.add_argument("--id", required=True)
         if name == "receive":
             parser.add_argument("--result-event", required=True, type=int)
@@ -407,6 +414,10 @@ def add_workitem_subparsers(workitem_parser) -> None:
             parser.add_argument("--fix-basis", default=None,
                                 help="Fix-only JSON file: user withdrawal source, original scope, "
                                      "covered ACs and coverage statement")
+        elif name == "rebind":
+            parser.add_argument("--file", required=True, help="Work IDs mapped to old and corrected repository roots")
+            parser.add_argument("--reason", required=True)
+            parser.add_argument("--evidence", action="append", required=True)
         else:
             parser.add_argument("--file", required=True)
         parser.set_defaults(func=function)

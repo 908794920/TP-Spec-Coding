@@ -16,7 +16,7 @@ from . import execution, security_authority as authority
 SCHEMA = "tp-spec.work-unit/v1"
 EVENT = "WORK_ITEM_RECORDED"
 CANDIDATE = "WORK_INTEGRATION_RECORDED"
-ACTIONS = {"create", "claim", "release", "retry", "result", "receive", "supersede"}
+ACTIONS = {"create", "claim", "release", "retry", "result", "receive", "supersede", "rebind"}
 TERMINAL_WORK_STATES = {"COMPLETED", "SUPERSEDED"}
 
 
@@ -234,6 +234,12 @@ def trusted(row):
             return None
     if action == "receive" and type(body.get("result_event_id")) is not int:
         return None
+    if action == "rebind" and not (
+            all(execution._nonempty(body.get(key)) for key in ("from_target_root", "target_root", "summary"))
+            and body["from_target_root"] != body["target_root"]
+            and type(body.get("receipt_event_id")) is int
+            and isinstance(body.get("evidence_items"), list) and body["evidence_items"]):
+        return None
     if action == "supersede" and not (
             execution._nonempty(body.get("summary")) and execution._nonempty(body.get("replacement_id"))
             and all(type(body.get(k)) is int and body[k] > 0 for k in ("result_event_id", "receipt_event_id"))
@@ -320,7 +326,7 @@ def project_units(rows, *, domain=None):
         record = {"event_id": row["id"], "created_at": row["created_at"],
                   "actor": row.get("actor_role"), "agent": row.get("actor_agent"), **body}
         permitted = {"PENDING": {"create", "claim", "supersede"}, "ACTIVE": {"release", "result"},
-                     "COMPLETED": {"receive", "retry"}, "SUPERSEDED": {"supersede"}}
+                     "COMPLETED": {"receive", "retry", "rebind"}, "SUPERSEDED": {"supersede"}}
         if action not in permitted[unit["recorded_state"]] or (action == "claim" and body["attempt"] != unit["attempt"] + 1):
             issues.append(f"WORK_TRANSITION_INVALID:{row['id']}")
             continue
@@ -354,6 +360,13 @@ def project_units(rows, *, domain=None):
                 issues.append(f"WORK_RECEIPT_INVALID:{row['id']}")
                 continue
             unit["receipt"] = record
+        elif action == "rebind":
+            if (video or unit["spec"]["target_root"] != body["from_target_root"]
+                    or unit["spec"]["repo_root"] != body["target_root"]
+                    or not unit["receipt"] or unit["receipt"]["event_id"] != body["receipt_event_id"]):
+                issues.append(f"WORK_REBIND_INVALID:{row['id']}")
+                continue
+            unit["spec"]["target_root"] = body["target_root"]
     return {"schema": SCHEMA, "units": units, "candidates": candidates, "issues": issues,
             "legacy_takeovers": legacy_takeovers}
 
@@ -485,6 +498,60 @@ def supersede(conn, task, facts, *, item_id, replacement_id, result_event_id, re
     conn.execute("UPDATE work_item SET status='SUPERSEDED',updated_at=? WHERE task_id=? AND item_id=?",
                  (dbmod.now_iso(), task_id, item_id))
     return {"item_id": item_id, "status": "SUPERSEDED", "event_id": event_id, "replayed": False}
+
+
+def rebind(conn, task, facts, selection, *, evidence, reason, actor, agent):
+    """Correct received Work targets by appending facts in the caller's transaction."""
+    from .change_set import ChangeSetError, _git_root
+    from .delivery_contract import load_repository_scope
+
+    coordinator(facts, actor, agent)
+    if not isinstance(selection, dict) or not selection:
+        raise ValueError("WORK_REBIND_SELECTION_REQUIRED")
+    task_id = task["task_id"]
+    scope = {Path(root).resolve() for root in load_repository_scope(conn, task_id)["repo_roots"]}
+    projection = read(conn, task_id)
+    if projection["issues"]:
+        raise ValueError("WORK_REBIND_INVALID_PROJECTION: " + ", ".join(projection["issues"]))
+    refs = references(conn, task_id, evidence, evidence=True)
+    summary = _text(reason, "rebind.reason")
+    results = []
+    for item_id, entry in selection.items():
+        if not isinstance(entry, dict) or set(entry) != {"from_target_root", "target_root"}:
+            raise ValueError("WORK_REBIND_SELECTION_INVALID: " + item_id)
+        item = checked_item(conn, task_id, item_id)
+        unit = projection["units"].get(item_id)
+        if (not unit or item["status"] != "COMPLETED" or unit["recorded_state"] != "COMPLETED"
+                or not unit["result"] or not unit["receipt"]):
+            raise ValueError("WORK_REBIND_REQUIRES_RECEIVED: " + item_id)
+        spec = unit["spec"]
+        target = Path(_text(entry["target_root"], "target_root")).resolve()
+        old = Path(_text(entry["from_target_root"], "from_target_root")).resolve()
+        if target not in scope or str(target) != spec["repo_root"] or old == target:
+            raise ValueError("WORK_REBIND_OUTSIDE_SCOPE: " + item_id)
+        try:
+            actual = _git_root(target)
+        except ChangeSetError as exc:
+            raise ValueError("WORK_REBIND_REPOSITORY_INVALID: " + item_id) from exc
+        if actual != target:
+            raise ValueError("WORK_REBIND_REPOSITORY_INVALID: " + item_id)
+        payload = {"from_target_root": str(old), "target_root": str(target),
+                   "receipt_event_id": unit["receipt"]["event_id"], "summary": summary,
+                   "evidence_items": refs}
+        if spec["target_root"] == str(target):
+            latest = next((h for h in reversed(unit["history"]) if h["action"] == "rebind"), None)
+            if latest is None or any(latest.get(k) != v for k, v in payload.items()):
+                raise ValueError("WORK_REBIND_STALE: " + item_id)
+            results.append({"item_id": item_id, "event_id": latest["event_id"], "replayed": True})
+            continue
+        if spec["target_root"] != str(old):
+            raise ValueError("WORK_REBIND_STALE: " + item_id)
+        event_id = append(conn, task, "rebind", payload, actor=actor, agent=agent, item=item_id)
+        results.append({"item_id": item_id, "event_id": event_id, "replayed": False})
+    updated = read(conn, task_id)
+    if updated["issues"]:
+        raise ValueError("WORK_REBIND_INVALID_PROJECTION: " + ", ".join(updated["issues"]))
+    return {"task_id": task_id, "rebound": results}
 
 
 def dependencies(conn, task_id, values, *, self_id=None):
